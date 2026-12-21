@@ -1,0 +1,19 @@
+name: FirmaIPA
+options: {deploymentTarget: {iOS: "16.0"}}
+packages:
+  Zsign: {url: https://github.com/khcrysalis/Zsign-Package, branch: package}
+  ZIPFoundation: {url: https://github.com/weichsel/ZIPFoundation, from: 0.9.19}
+targets:
+  FirmaIPA:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    scheme: {}
+    dependencies: [{package: Zsign}, {package: ZIPFoundation}]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.lore.firmaipa
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      MARKETING_VERSION: "1.0"
+      CURRENT_PROJECT_VERSION: 1
+      SWIFT_VERSION: "5.0"
