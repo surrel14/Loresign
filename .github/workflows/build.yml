@@ -1,0 +1,12 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: brew install xcodegen && xcodegen
+      - run: xcodebuild -project FirmaIPA.xcodeproj -scheme FirmaIPA -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+      - run: mkdir Payload && cp -r build/Build/Products/Release-iphoneos/FirmaIPA.app Payload/ && zip -qry FirmaIPA.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: {name: FirmaIPA, path: FirmaIPA.ipa}
