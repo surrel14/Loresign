@@ -1,83 +1,303 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-@main struct FirmaIPAApp: App {
-    var body: some Scene { WindowGroup { ContentView() } }
+enum Theme {
+    static let colors: [(String, Color)] = [("indigo", .indigo), ("blue", .blue), ("teal", .teal), ("green", .green), ("orange", .orange), ("pink", .pink)]
+    static func color(_ name: String) -> Color { colors.first { $0.0 == name }?.1 ?? .indigo }
 }
 
-enum Slot: String, CaseIterable {
-    case ipa, p12, mobileprovision
-    var title: String {
-        switch self {
-        case .ipa: return "App (.ipa)"
-        case .p12: return "Certificato (.p12)"
-        case .mobileprovision: return "Profilo (.mobileprovision)"
+@main struct LoresignApp: App {
+    @State private var store = Store()
+    @AppStorage("tint") private var tint = "indigo"
+    @AppStorage("scheme") private var scheme = 0
+
+    var body: some Scene {
+        WindowGroup {
+            TabView {
+                LibraryView().tabItem { Label("Libreria", systemImage: "square.stack.3d.up.fill") }
+                CertsView().tabItem { Label("Certificati", systemImage: "checkmark.seal.fill") }
+                SettingsView().tabItem { Label("Impostazioni", systemImage: "gearshape.fill") }
+            }
+            .environment(store)
+            .tint(Theme.color(tint))
+            .preferredColorScheme(scheme == 0 ? nil : scheme == 1 ? .light : .dark)
         }
     }
-    var url: URL { URL.documentsDirectory.appendingPathComponent("current.\(rawValue)") }
 }
 
-struct ContentView: View {
-    @State private var slot = Slot.ipa
+extension View {
+    func errorAlert(_ message: Binding<String?>) -> some View {
+        alert("Errore", isPresented: Binding(get: { message.wrappedValue != nil }, set: { if !$0 { message.wrappedValue = nil } }),
+              actions: {}, message: { Text(message.wrappedValue ?? "") })
+    }
+}
+
+struct Icon: View {
+    let data: Data?
+    let size: CGFloat
+    var body: some View {
+        Group {
+            if let data, let img = UIImage(data: data) { Image(uiImage: img).resizable() }
+            else { Image(systemName: "app.dashed").resizable().padding(size * 0.25).foregroundStyle(.secondary).background(.quaternary) }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.225, style: .continuous))
+    }
+}
+
+struct LibraryView: View {
+    @Environment(Store.self) private var store
+    @State private var importing = false
+    @State private var selected: AppItem?
+    @State private var error: String?
+    @State private var query = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { app in
+                    HStack(spacing: 12) {
+                        Icon(data: app.icon, size: 56)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.name).font(.headline)
+                            Text("\(app.version) · \(ByteCountFormatter.string(fromByteCount: Int64(app.size), countStyle: .file))")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Text(app.bundle).font(.caption).foregroundStyle(.tertiary).lineLimit(1)
+                        }
+                        Spacer()
+                        Button("Firma") { selected = app }
+                            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).bold()
+                    }
+                    .padding(.vertical, 4)
+                    .swipeActions { Button("Elimina", role: .destructive) { store.delete(app) } }
+                }
+            }
+            .overlay {
+                if store.apps.isEmpty {
+                    ContentUnavailableView("Nessuna app", systemImage: "square.and.arrow.down",
+                                           description: Text("Tocca + per importare un file .ipa"))
+                }
+            }
+            .searchable(text: $query)
+            .navigationTitle("Libreria")
+            .toolbar { Button("Importa", systemImage: "plus") { importing = true } }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+                do { for url in try result.get() { try store.importApp(url) } }
+                catch { self.error = error.localizedDescription }
+            }
+            .sheet(item: $selected) { SignView(app: $0) }
+            .errorAlert($error)
+        }
+    }
+}
+
+struct SignView: View {
+    let app: AppItem
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("cert") private var certID = ""
+    @State private var options: Options
     @State private var picking = false
-    @State private var loaded: Set<Slot> = []
-    @State private var password = ""
-    @State private var bundleID = ""
-    @State private var status = ""
     @State private var busy = false
+    @State private var status = ""
+    @State private var signed: URL?
+
+    init(app: AppItem) {
+        self.app = app
+        _options = State(initialValue: Options(name: app.name, bundle: app.bundle, version: app.version))
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("File") {
-                    ForEach(Slot.allCases, id: \.self) { s in
-                        Button { slot = s; picking = true } label: {
-                            Label(s.title, systemImage: loaded.contains(s) ? "checkmark.circle.fill" : "plus.circle")
+                Section {
+                    VStack(spacing: 8) {
+                        Icon(data: app.icon, size: 96)
+                        Text(app.name).font(.title2.bold())
+                    }.frame(maxWidth: .infinity)
+                }.listRowBackground(Color.clear)
+                Section("Personalizza") {
+                    LabeledContent("Nome") { TextField("Nome", text: $options.name).multilineTextAlignment(.trailing) }
+                    LabeledContent("Bundle ID") {
+                        TextField("Bundle ID", text: $options.bundle).multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    LabeledContent("Versione") { TextField("Versione", text: $options.version).multilineTextAlignment(.trailing) }
+                }
+                Section("Certificato") {
+                    if store.certs.isEmpty { Text("Aggiungilo nella tab Certificati").foregroundStyle(.secondary) }
+                    else {
+                        Picker("Certificato", selection: Binding(get: { store.cert(certID)?.id.uuidString ?? "" }, set: { certID = $0 })) {
+                            ForEach(store.certs) { Text($0.name).tag($0.id.uuidString) }
                         }
                     }
                 }
-                Section("Firma") {
-                    SecureField("Password del .p12", text: $password)
-                    TextField("Nuovo bundle ID (facoltativo)", text: $bundleID)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                }
                 Section {
-                    Button("Firma e installa", action: run)
-                        .disabled(busy || loaded.count < 3)
-                    if busy { ProgressView() }
-                } footer: { Text(status) }
+                    ForEach(options.dylibs, id: \.self) { Label($0.lastPathComponent, systemImage: "puzzlepiece.extension") }
+                        .onDelete { options.dylibs.remove(atOffsets: $0) }
+                    Button("Aggiungi .dylib", systemImage: "plus") { picking = true }
+                } header: { Text("Dylib da iniettare") } footer: { Text("Solo dylib autonomi: quelli che richiedono Substrate non partono.") }
+                if let signed { Section { ShareLink("Condividi IPA firmato", item: signed) } }
+                if !status.isEmpty { Section { Text(status).font(.footnote) } }
             }
-            .navigationTitle("FirmaIPA")
+            .safeAreaInset(edge: .bottom) {
+                Button(action: run) {
+                    Group { if busy { ProgressView() } else { Text("Firma e installa").bold() } }.frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
+                .padding().background(.bar)
+                .disabled(busy || store.cert(certID) == nil)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Chiudi") { dismiss() } }
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+                do {
+                    let src = try result.get()
+                    guard src.pathExtension.lowercased() == "dylib" else { throw Failure("Serve un file .dylib") }
+                    let dst = FileManager.default.temporaryDirectory.appendingPathComponent(src.lastPathComponent)
+                    try Files.copy(src, to: dst)
+                    if !options.dylibs.contains(dst) { options.dylibs.append(dst) }
+                } catch { status = error.localizedDescription }
+            }
         }
-        .disabled(busy)
-        .onAppear { loaded = Set(Slot.allCases.filter { FileManager.default.fileExists(atPath: $0.url.path) }) }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.data], onCompletion: importFile)
-    }
-
-    private func importFile(_ result: Result<URL, Error>) {
-        do {
-            let src = try result.get()
-            guard src.pathExtension.lowercased() == slot.rawValue else { throw Failure("Serve un file .\(slot.rawValue)") }
-            let scoped = src.startAccessingSecurityScopedResource()
-            defer { if scoped { src.stopAccessingSecurityScopedResource() } }
-            try? FileManager.default.removeItem(at: slot.url)
-            loaded.remove(slot)
-            try FileManager.default.copyItem(at: src, to: slot.url)
-            loaded.insert(slot)
-            status = ""
-        } catch { status = error.localizedDescription }
+        .interactiveDismissDisabled(busy)
     }
 
     private func run() {
-        busy = true
-        status = "Firmo…"
-        let pwd = password, bid = bundleID
+        guard let cert = store.cert(certID) else { return }
+        busy = true; status = "Firmo…"
+        let opts = options, item = app
         Task {
             do {
-                let app = try await Task.detached { try Signer.sign(password: pwd, bundleID: bid) }.value
-                try Installer.shared.install(app)
-                status = "Tocca Installa e lascia FirmaIPA aperta finché finisce."
+                let result = try await Task.detached { try Signer.sign(item, cert: cert, options: opts) }.value
+                signed = result.ipa
+                try Installer.shared.install(result)
+                status = "Tocca Installa e lascia Loresign aperta finché finisce."
             } catch { status = error.localizedDescription }
             busy = false
+        }
+    }
+}
+
+struct CertsView: View {
+    @Environment(Store.self) private var store
+    @AppStorage("cert") private var certID = ""
+    @State private var adding = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.certs) { c in
+                    let status = state(c)
+                    Button { certID = c.id.uuidString } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "checkmark.seal.fill").font(.title).foregroundStyle(status.1)
+                            VStack(alignment: .leading) {
+                                Text(c.name).font(.headline).foregroundStyle(.primary)
+                                Text(status.0).font(.subheadline).foregroundStyle(status.1)
+                            }
+                            Spacer()
+                            if store.cert(certID)?.id == c.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint) }
+                        }
+                    }
+                    .swipeActions { Button("Elimina", role: .destructive) { store.delete(c) } }
+                }
+            }
+            .overlay {
+                if store.certs.isEmpty {
+                    ContentUnavailableView("Nessun certificato", systemImage: "checkmark.seal",
+                                           description: Text("Aggiungi un .p12 e il suo .mobileprovision"))
+                }
+            }
+            .navigationTitle("Certificati")
+            .toolbar { Button("Aggiungi", systemImage: "plus") { adding = true } }
+            .sheet(isPresented: $adding) { AddCertView() }
+        }
+    }
+
+    private func state(_ c: Cert) -> (String, Color) {
+        guard let exp = c.expires else { return ("Scadenza sconosciuta", .secondary) }
+        if exp < .now { return ("Scaduto", .red) }
+        let days = Calendar.current.dateComponents([.day], from: .now, to: exp).day ?? 0
+        return ("Scade il \(exp.formatted(date: .abbreviated, time: .omitted))", days < 14 ? .orange : .green)
+    }
+}
+
+struct AddCertView: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var p12: URL?
+    @State private var profile: URL?
+    @State private var password = ""
+    @State private var picking = false
+    @State private var kind = "p12"
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                pickRow("Certificato .p12", file: p12, kind: "p12")
+                pickRow("Profilo .mobileprovision", file: profile, kind: "mobileprovision")
+                SecureField("Password del .p12", text: $password)
+            }
+            .navigationTitle("Nuovo certificato")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Salva") {
+                        do { try store.addCert(p12: p12!, profile: profile!, password: password); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }.disabled(p12 == nil || profile == nil)
+                }
+            }
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+                guard let url = try? result.get() else { return }
+                guard url.pathExtension.lowercased() == kind else { error = "Serve un file .\(kind)"; return }
+                if kind == "p12" { p12 = url } else { profile = url }
+            }
+            .errorAlert($error)
+        }
+    }
+
+    private func pickRow(_ title: String, file: URL?, kind: String) -> some View {
+        Button { self.kind = kind; picking = true } label: {
+            HStack {
+                Text(title).foregroundStyle(.primary)
+                Spacer()
+                if let file { Text(file.lastPathComponent).lineLimit(1).foregroundStyle(.secondary); Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                else { Image(systemName: "plus.circle").foregroundStyle(.tint) }
+            }
+        }
+    }
+}
+
+struct SettingsView: View {
+    @AppStorage("tint") private var tint = "indigo"
+    @AppStorage("scheme") private var scheme = 0
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Aspetto") {
+                    Picker("Tema", selection: $scheme) {
+                        Text("Sistema").tag(0); Text("Chiaro").tag(1); Text("Scuro").tag(2)
+                    }.pickerStyle(.segmented)
+                    HStack {
+                        ForEach(Theme.colors, id: \.0) { name, color in
+                            Circle().fill(color).frame(width: 34, height: 34)
+                                .overlay { if tint == name { Image(systemName: "checkmark").font(.footnote.bold()).foregroundStyle(.white) } }
+                                .onTapGesture { tint = name }
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+                Section("Info") {
+                    LabeledContent("Versione", value: "2.0")
+                    LabeledContent("Installazione", value: "Server locale")
+                }
+            }
+            .navigationTitle("Impostazioni")
         }
     }
 }
