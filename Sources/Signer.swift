@@ -39,7 +39,12 @@ enum Files {
         let scoped = src.startAccessingSecurityScopedResource()
         defer { if scoped { src.stopAccessingSecurityScopedResource() } }
         try? FileManager.default.removeItem(at: dst)
-        try FileManager.default.copyItem(at: src, to: dst)
+        var coordError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: src, options: [], error: &coordError) { url in
+            do { try FileManager.default.copyItem(at: url, to: dst) } catch { copyError = error }
+        }
+        if let e = coordError ?? copyError { throw e }
     }
 }
 
@@ -78,14 +83,15 @@ enum Keychain {
 
     func cert(_ id: String) -> Cert? { certs.first { $0.id.uuidString == id } ?? certs.first }
 
-    func importApp(_ src: URL) throws {
+    static func prepare(_ src: URL) throws -> AppItem {
         let id = UUID()
         let dst = Files.dir("Apps").appendingPathComponent("\(id).ipa")
         try Files.copy(src, to: dst)
-        do { apps.insert(try Reader.app(from: dst, id: id), at: 0) }
+        do { return try Reader.app(from: dst, id: id) }
         catch { try? FileManager.default.removeItem(at: dst); throw error }
-        save()
     }
+
+    func add(_ item: AppItem) { apps.insert(item, at: 0); save() }
 
     func addCert(p12: URL, profile: URL, password: String) throws {
         var c = Cert(name: "Certificato", expires: nil)
