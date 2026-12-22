@@ -20,7 +20,7 @@ enum Theme {
             }
             .environment(store)
             .tint(Theme.color(tint))
-            .preferredColorScheme(scheme == 0 ? nil : scheme == 1 ? .light : .dark)
+           .preferredColorScheme([nil, ColorScheme.light, .dark][scheme])
         }
     }
 }
