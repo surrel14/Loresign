@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import ZIPFoundation
 import Zsign
 
@@ -9,34 +10,167 @@ struct Failure: LocalizedError {
 
 struct SignedApp { let ipa: URL; let id, name, version: String }
 
+struct AppItem: Codable, Identifiable {
+    var id = UUID()
+    var name, bundle, version: String
+    var size: Int
+    var icon: Data?
+    var url: URL { Files.dir("Apps").appendingPathComponent("\(id).ipa") }
+}
+
+struct Cert: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var expires: Date?
+    var p12: URL { Files.dir("Certs").appendingPathComponent("\(id).p12") }
+    var profile: URL { Files.dir("Certs").appendingPathComponent("\(id).mobileprovision") }
+}
+
+struct Options { var name, bundle, version: String; var dylibs: [URL] = [] }
+
+enum Files {
+    static func dir(_ name: String) -> URL {
+        let u = URL.documentsDirectory.appendingPathComponent(name)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+    static func copy(_ src: URL, to dst: URL) throws {
+        let scoped = src.startAccessingSecurityScopedResource()
+        defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+        try? FileManager.default.removeItem(at: dst)
+        try FileManager.default.copyItem(at: src, to: dst)
+    }
+}
+
+enum Keychain {
+    private static func query(_ id: UUID) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "loresign.p12", kSecAttrAccount: id.uuidString]
+    }
+    static func set(_ value: String, for id: UUID) {
+        SecItemDelete(query(id) as CFDictionary)
+        var q = query(id)
+        q[kSecValueData] = Data(value.utf8)
+        SecItemAdd(q as CFDictionary, nil)
+    }
+    static func get(_ id: UUID) -> String {
+        var q = query(id)
+        q[kSecReturnData] = true
+        var out: CFTypeRef?
+        SecItemCopyMatching(q as CFDictionary, &out)
+        return (out as? Data).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    }
+    static func remove(_ id: UUID) { SecItemDelete(query(id) as CFDictionary) }
+}
+
+@Observable final class Store {
+    var apps: [AppItem] = []
+    var certs: [Cert] = []
+    private struct DB: Codable { var apps: [AppItem]; var certs: [Cert] }
+    private let file = URL.documentsDirectory.appendingPathComponent("library.json")
+
+    init() {
+        if let d = try? Data(contentsOf: file), let db = try? JSONDecoder().decode(DB.self, from: d) {
+            apps = db.apps; certs = db.certs
+        }
+    }
+    private func save() { try? JSONEncoder().encode(DB(apps: apps, certs: certs)).write(to: file, options: .atomic) }
+
+    func cert(_ id: String) -> Cert? { certs.first { $0.id.uuidString == id } ?? certs.first }
+
+    func importApp(_ src: URL) throws {
+        let id = UUID()
+        let dst = Files.dir("Apps").appendingPathComponent("\(id).ipa")
+        try Files.copy(src, to: dst)
+        do { apps.insert(try Reader.app(from: dst, id: id), at: 0) }
+        catch { try? FileManager.default.removeItem(at: dst); throw error }
+        save()
+    }
+
+    func addCert(p12: URL, profile: URL, password: String) throws {
+        var c = Cert(name: "Certificato", expires: nil)
+        try Files.copy(p12, to: c.p12)
+        try Files.copy(profile, to: c.profile)
+        let data = try Data(contentsOf: c.profile)
+        if let a = data.range(of: Data("<?xml".utf8)), let b = data.range(of: Data("</plist>".utf8)),
+           let p = try? PropertyListSerialization.propertyList(from: data[a.lowerBound..<b.upperBound], format: nil) as? [String: Any] {
+            c.name = (p["Name"] as? String) ?? (p["TeamName"] as? String) ?? c.name
+            c.expires = p["ExpirationDate"] as? Date
+        }
+        Keychain.set(password, for: c.id)
+        certs.append(c)
+        save()
+    }
+
+    func delete(_ a: AppItem) { try? FileManager.default.removeItem(at: a.url); apps.removeAll { $0.id == a.id }; save() }
+    func delete(_ c: Cert) {
+        try? FileManager.default.removeItem(at: c.p12); try? FileManager.default.removeItem(at: c.profile)
+        Keychain.remove(c.id); certs.removeAll { $0.id == c.id }; save()
+    }
+}
+
+enum Reader {
+    static func app(from url: URL, id: UUID) throws -> AppItem {
+        let zip = try Archive(url: url, accessMode: .read)
+        func data(_ e: Entry) throws -> Data { var d = Data(); _ = try zip.extract(e) { d.append($0) }; return d }
+        guard let entry = zip.first(where: {
+            let p = $0.path.split(separator: "/")
+            return p.count == 3 && p[0] == "Payload" && p[1].hasSuffix(".app") && p[2] == "Info.plist"
+        }), let info = try PropertyListSerialization.propertyList(from: data(entry), format: nil) as? [String: Any],
+              let bundle = info["CFBundleIdentifier"] as? String else { throw Failure("IPA non valido") }
+        let root = String(entry.path.dropLast("Info.plist".count))
+        let primary = (info["CFBundleIcons"] as? [String: Any])?["CFBundlePrimaryIcon"] as? [String: Any]
+        let icon = (primary?["CFBundleIconFiles"] as? [String])?.last.flatMap { name in
+            zip.filter { $0.path.hasPrefix(root + name) && $0.path.hasSuffix(".png") }
+                .max { $0.uncompressedSize < $1.uncompressedSize }
+        }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return AppItem(id: id,
+                       name: (info["CFBundleDisplayName"] ?? info["CFBundleName"]) as? String ?? "App",
+                       bundle: bundle,
+                       version: info["CFBundleShortVersionString"] as? String ?? "1.0",
+                       size: size, icon: icon.flatMap { try? data($0) })
+    }
+}
+
 enum Signer {
-    static func sign(password: String, bundleID: String) throws -> SignedApp {
+    static func sign(_ item: AppItem, cert: Cert, options o: Options) throws -> SignedApp {
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("work")
-        let out = fm.temporaryDirectory.appendingPathComponent("signed.ipa")
         try? fm.removeItem(at: work)
-        try? fm.removeItem(at: out)
         defer { try? fm.removeItem(at: work) }
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
-        try fm.unzipItem(at: Slot.ipa.url, to: work)
+        try fm.unzipItem(at: item.url, to: work)
 
         let payload = work.appendingPathComponent("Payload")
         guard let app = try fm.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil)
             .first(where: { $0.pathExtension == "app" }) else { throw Failure("IPA non valido") }
 
+        if !o.dylibs.isEmpty {
+            guard let exe = NSDictionary(contentsOf: app.appendingPathComponent("Info.plist"))?["CFBundleExecutable"] as? String
+            else { throw Failure("Eseguibile non trovato") }
+            for lib in o.dylibs {
+                try Files.copy(lib, to: app.appendingPathComponent(lib.lastPathComponent))
+                guard Zsign.injectDyLib(appExecutable: app.appendingPathComponent(exe).path,
+                                        with: "@executable_path/\(lib.lastPathComponent)", weak: false)
+                else { throw Failure("Iniezione fallita: \(lib.lastPathComponent)") }
+            }
+        }
+
+        let name = o.name.isEmpty ? item.name : o.name
+        let bundle = o.bundle.isEmpty ? item.bundle : o.bundle
+        let version = o.version.isEmpty ? item.version : o.version
         guard Zsign.sign(appPath: app.path,
-                         provisionPath: Slot.mobileprovision.url.path,
-                         p12Path: Slot.p12.url.path,
-                         p12Password: password,
-                         customIdentifier: bundleID)
+                         provisionPath: cert.profile.path,
+                         p12Path: cert.p12.path,
+                         p12Password: Keychain.get(cert.id),
+                         customIdentifier: bundle == item.bundle ? "" : bundle,
+                         customName: name == item.name ? "" : name,
+                         customVersion: version == item.version ? "" : version)
         else { throw Failure("Firma fallita: controlla password, certificato e profilo") }
 
-        guard let info = NSDictionary(contentsOf: app.appendingPathComponent("Info.plist")),
-              let id = info["CFBundleIdentifier"] as? String else { throw Failure("Info.plist illeggibile") }
-        let name = (info["CFBundleDisplayName"] ?? info["CFBundleName"]) as? String ?? "App"
-        let version = info["CFBundleShortVersionString"] as? String ?? "1.0"
-
+        let out = fm.temporaryDirectory.appendingPathComponent(name.replacingOccurrences(of: "/", with: "-") + ".ipa")
+        try? fm.removeItem(at: out)
         try fm.zipItem(at: payload, to: out)
-        return SignedApp(ipa: out, id: id, name: name, version: version)
+        return SignedApp(ipa: out, id: bundle, name: name, version: version)
     }
 }
