@@ -20,15 +20,16 @@ enum Theme {
             }
             .environment(store)
             .tint(Theme.color(tint))
-           .preferredColorScheme([nil, ColorScheme.light, .dark][scheme])
+            .preferredColorScheme([nil, ColorScheme.light, .dark][scheme])
         }
     }
 }
 
-extension View {
-    func errorAlert(_ message: Binding<String?>) -> some View {
-        alert("Errore", isPresented: Binding(get: { message.wrappedValue != nil }, set: { if !$0 { message.wrappedValue = nil } }),
-              actions: {}, message: { Text(message.wrappedValue ?? "") })
+struct Banner: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.footnote).padding(12).frame(maxWidth: .infinity)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous)).padding()
     }
 }
 
@@ -49,7 +50,7 @@ struct LibraryView: View {
     @Environment(Store.self) private var store
     @State private var importing = false
     @State private var selected: AppItem?
-    @State private var error: String?
+    @State private var message: String?
     @State private var query = ""
 
     var body: some View {
@@ -81,12 +82,20 @@ struct LibraryView: View {
             .searchable(text: $query)
             .navigationTitle("Libreria")
             .toolbar { Button("Importa", systemImage: "plus") { importing = true } }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
-                do { for url in try result.get() { try store.importApp(url) } }
-                catch { self.error = error.localizedDescription }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                guard let urls = try? result.get() else { message = "Selezione non riuscita"; return }
+                message = "Importo…"
+                Task {
+                    var failure: String?
+                    for url in urls {
+                        do { store.add(try await Task.detached { try Store.prepare(url) }.value) }
+                        catch { failure = "\(url.lastPathComponent): \(error.localizedDescription)" }
+                    }
+                    message = failure
+                }
             }
             .sheet(item: $selected) { SignView(app: $0) }
-            .errorAlert($error)
+            .safeAreaInset(edge: .bottom) { if let message { Banner(text: message) } }
         }
     }
 }
@@ -150,7 +159,7 @@ struct SignView: View {
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Chiudi") { dismiss() } }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { result in
                 do {
                     let src = try result.get()
                     guard src.pathExtension.lowercased() == "dylib" else { throw Failure("Serve un file .dylib") }
@@ -231,7 +240,7 @@ struct AddCertView: View {
     @State private var password = ""
     @State private var picking = false
     @State private var kind = "p12"
-    @State private var error: String?
+    @State private var message: String?
 
     var body: some View {
         NavigationStack {
@@ -247,16 +256,16 @@ struct AddCertView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Salva") {
                         do { try store.addCert(p12: p12!, profile: profile!, password: password); dismiss() }
-                        catch { self.error = error.localizedDescription }
+                        catch { self.message = error.localizedDescription }
                     }.disabled(p12 == nil || profile == nil)
                 }
             }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { result in
                 guard let url = try? result.get() else { return }
-                guard url.pathExtension.lowercased() == kind else { error = "Serve un file .\(kind)"; return }
+                guard url.pathExtension.lowercased() == kind else { message = "Serve un file .\(kind)"; return }
                 if kind == "p12" { p12 = url } else { profile = url }
             }
-            .errorAlert($error)
+            .safeAreaInset(edge: .bottom) { if let message { Banner(text: message) } }
         }
     }
 
