@@ -25,6 +25,31 @@ enum Theme {
     }
 }
 
+struct DocumentPicker: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    var multiple = false
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = multiple
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: DocumentPicker
+        init(_ parent: DocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            parent.isPresented = false
+            parent.onPick(urls)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { parent.isPresented = false }
+    }
+}
+
 struct Banner: View {
     let text: String
     var body: some View {
@@ -82,8 +107,7 @@ struct LibraryView: View {
             .searchable(text: $query)
             .navigationTitle("Libreria")
             .toolbar { Button("Importa", systemImage: "plus") { importing = true } }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-                guard let urls = try? result.get() else { message = "Selezione non riuscita"; return }
+            .fullScreenCover(isPresented: $importing) { DocumentPicker(isPresented: $importing, multiple: true) { urls in
                 message = "Importo…"
                 Task {
                     var failure: String?
@@ -93,7 +117,7 @@ struct LibraryView: View {
                     }
                     message = failure
                 }
-            }
+            } }
             .sheet(item: $selected) { SignView(app: $0) }
             .safeAreaInset(edge: .bottom) { if let message { Banner(text: message) } }
         }
@@ -159,15 +183,14 @@ struct SignView: View {
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Chiudi") { dismiss() } }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { result in
+            .sheet(isPresented: $picking) { DocumentPicker(isPresented: $picking) { urls in
                 do {
-                    let src = try result.get()
-                    guard src.pathExtension.lowercased() == "dylib" else { throw Failure("Serve un file .dylib") }
+                    guard let src = urls.first, src.pathExtension.lowercased() == "dylib" else { throw Failure("Serve un file .dylib") }
                     let dst = FileManager.default.temporaryDirectory.appendingPathComponent(src.lastPathComponent)
                     try Files.copy(src, to: dst)
                     if !options.dylibs.contains(dst) { options.dylibs.append(dst) }
                 } catch { status = error.localizedDescription }
-            }
+            } }
         }
         .interactiveDismissDisabled(busy)
     }
@@ -260,11 +283,11 @@ struct AddCertView: View {
                     }.disabled(p12 == nil || profile == nil)
                 }
             }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { result in
-                guard let url = try? result.get() else { return }
+            .sheet(isPresented: $picking) { DocumentPicker(isPresented: $picking) { urls in
+                guard let url = urls.first else { return }
                 guard url.pathExtension.lowercased() == kind else { message = "Serve un file .\(kind)"; return }
                 if kind == "p12" { p12 = url } else { profile = url }
-            }
+            } }
             .safeAreaInset(edge: .bottom) { if let message { Banner(text: message) } }
         }
     }
