@@ -16,6 +16,7 @@ struct AppItem: Codable, Identifiable {
     var name, bundle, version: String
     var size: Int
     var icon: Data?
+    var signedAt: Date?
     var url: URL { Files.dir("Apps").appendingPathComponent("\(id).ipa") }
 }
 
@@ -27,13 +28,21 @@ struct Cert: Codable, Identifiable {
     var profile: URL { Files.dir("Certs").appendingPathComponent("\(id).mobileprovision") }
 }
 
-struct Options { var name, bundle, version: String; var dylibs: [URL] = [] }
+struct Options {
+    var name, bundle, version: String
+    var dylibs: [URL] = []
+    var fileSharing = false, proMotion = false, removePlugins = false, removeDevices = false
+}
 
 enum Files {
     static func dir(_ name: String) -> URL {
         let u = URL.documentsDirectory.appendingPathComponent(name)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
+    }
+    static func size(_ dir: URL) -> Int64 {
+        let files = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey])?.allObjects as? [URL] ?? []
+        return files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     }
     static func copy(_ src: URL, to dst: URL) throws {
         let scoped = src.startAccessingSecurityScopedResource()
@@ -89,6 +98,15 @@ enum Keychain {
         try Files.copy(src, to: dst)
         do { return try Reader.app(from: dst, id: id) }
         catch { try? FileManager.default.removeItem(at: dst); throw error }
+    }
+
+    func addSigned(_ r: SignedApp, from item: AppItem) throws {
+        let id = UUID()
+        let dst = Files.dir("Apps").appendingPathComponent("\(id).ipa")
+        try FileManager.default.copyItem(at: r.ipa, to: dst)
+        let size = (try? dst.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        apps.insert(AppItem(id: id, name: r.name, bundle: r.id, version: r.version, size: size, icon: item.icon, signedAt: .now), at: 0)
+        save()
     }
 
     func add(_ item: AppItem) { apps.insert(item, at: 0); save() }
@@ -147,6 +165,7 @@ enum Signer {
         defer { try? fm.removeItem(at: work) }
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         try fm.unzipItem(at: item.url, to: work)
+        Trace.log("unzip ok")
 
         let payload = work.appendingPathComponent("Payload")
         guard let app = try fm.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil)
@@ -163,9 +182,21 @@ enum Signer {
             }
         }
 
+        if o.removePlugins { for d in ["PlugIns", "Watch"] { try? fm.removeItem(at: app.appendingPathComponent(d)) } }
+        let infoURL = app.appendingPathComponent("Info.plist")
+        if o.fileSharing || o.proMotion || o.removeDevices, let info = NSMutableDictionary(contentsOf: infoURL) {
+            if o.fileSharing {
+                info.setObject(true, forKey: "UIFileSharingEnabled" as NSString)
+                info.setObject(true, forKey: "LSSupportsOpeningDocumentsInPlace" as NSString)
+            }
+            if o.proMotion { info.setObject(true, forKey: "CADisableMinimumFrameDurationOnPhone" as NSString) }
+            if o.removeDevices { info.removeObject(forKey: "UISupportedDevices") }
+            info.write(to: infoURL, atomically: true)
+        }
         let name = o.name.isEmpty ? item.name : o.name
         let bundle = o.bundle.isEmpty ? item.bundle : o.bundle
         let version = o.version.isEmpty ? item.version : o.version
+        Trace.log("sign: start")
         guard Zsign.sign(appPath: app.path,
                          provisionPath: cert.profile.path,
                          p12Path: cert.p12.path,
@@ -174,10 +205,54 @@ enum Signer {
                          customName: name == item.name ? "" : name,
                          customVersion: version == item.version ? "" : version)
         else { throw Failure("Firma fallita: controlla password, certificato e profilo") }
+        Trace.log("sign: ok")
 
         let out = fm.temporaryDirectory.appendingPathComponent(name.replacingOccurrences(of: "/", with: "-") + ".ipa")
         try? fm.removeItem(at: out)
         try fm.zipItem(at: payload, to: out)
+        Trace.log("zip ok")
         return SignedApp(ipa: out, id: bundle, name: name, version: version)
+    }
+}
+
+enum Trace {
+    static let file = URL.documentsDirectory.appendingPathComponent("trace.txt")
+    static var text: String { (try? String(contentsOf: file, encoding: .utf8)) ?? "" }
+    static func reset() { try? "".write(to: file, atomically: false, encoding: .utf8) }
+    static func log(_ s: String) { try? (text + s + "\n").write(to: file, atomically: false, encoding: .utf8) }
+}
+
+/// Esegue codice nativo (zsign) su un thread con 16 MB di stack.
+enum Work {
+    static func run<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            let thread = Thread { cont.resume(with: Result { try body() }) }
+            thread.stackSize = 16 << 20
+            thread.start()
+        }
+    }
+}
+
+struct RepoApp: Identifiable {
+    let id: String
+    let name, bundle, version, subtitle: String
+    let icon: URL?
+    let download: URL
+}
+
+enum Repo {
+    static func fetch(_ url: URL) async throws -> (String, [RepoApp]) {
+        let (data, _) = try await URLSession.shared.data(from: url)
+        guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure("Sorgente non valida") }
+        let apps = (j["apps"] as? [[String: Any]] ?? []).compactMap { a -> RepoApp? in
+            let v = (a["versions"] as? [[String: Any]])?.first
+            guard let name = a["name"] as? String, let bundle = a["bundleIdentifier"] as? String,
+                  let dl = ((v?["downloadURL"] ?? a["downloadURL"]) as? String).flatMap(URL.init(string:)) else { return nil }
+            return RepoApp(id: bundle + dl.absoluteString, name: name, bundle: bundle,
+                           version: (v?["version"] ?? a["version"]) as? String ?? "",
+                           subtitle: (a["subtitle"] ?? a["developerName"]) as? String ?? "",
+                           icon: (a["iconURL"] as? String).flatMap(URL.init(string:)), download: dl)
+        }
+        return (j["name"] as? String ?? url.host ?? "Sorgente", apps)
     }
 }
