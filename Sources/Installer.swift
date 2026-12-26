@@ -12,7 +12,7 @@ final class Installer {
         params.requiredInterfaceType = .loopback
         params.allowLocalEndpointReuse = true
         let server = try NWListener(using: params, on: 8765)
-        server.newConnectionHandler = { c in
+        server.newConnectionHandler = { @Sendable c in
             c.start(queue: .global())
             Self.handle(c, app.ipa)
         }
@@ -21,7 +21,8 @@ final class Installer {
         let encoded = manifest.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!
             .addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
         let link = URL(string: "itms-services://?action=download-manifest&url=\(encoded)")!
-        server.stateUpdateHandler = { state in
+        server.stateUpdateHandler = { @Sendable state in
+            Trace.log("listener: \(state)")
             if case .ready = state { DispatchQueue.main.async { UIApplication.shared.open(link) } }
         }
         server.start(queue: .global())
