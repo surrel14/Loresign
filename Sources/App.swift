@@ -15,6 +15,7 @@ enum Theme {
         WindowGroup {
             TabView {
                 LibraryView().tabItem { Label("Libreria", systemImage: "square.stack.3d.up.fill") }
+                SourcesView().tabItem { Label("Sorgenti", systemImage: "globe") }
                 CertsView().tabItem { Label("Certificati", systemImage: "checkmark.seal.fill") }
                 SettingsView().tabItem { Label("Impostazioni", systemImage: "gearshape.fill") }
             }
@@ -77,21 +78,33 @@ struct LibraryView: View {
     @State private var selected: AppItem?
     @State private var message: String?
     @State private var query = ""
+    @State private var showSigned = false
+
+    private func act(_ app: AppItem) {
+        guard app.signedAt != nil else { selected = app; return }
+        do {
+            try Installer.shared.install(SignedApp(ipa: app.url, id: app.bundle, name: app.name, version: app.version))
+            message = "Tocca Installa e lascia Loresign aperta finché finisce."
+        } catch { message = error.localizedDescription }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(store.apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { app in
+                Picker("Vista", selection: $showSigned) {
+                    Text("Importate").tag(false); Text("Firmate").tag(true)
+                }.pickerStyle(.segmented).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+                ForEach(store.apps.filter { ($0.signedAt != nil) == showSigned && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }) { app in
                     HStack(spacing: 12) {
                         Icon(data: app.icon, size: 56)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(app.name).font(.headline)
-                            Text("\(app.version) · \(ByteCountFormatter.string(fromByteCount: Int64(app.size), countStyle: .file))")
+                            Text("\(app.version) · \(ByteCountFormatter.string(fromByteCount: Int64(app.size), countStyle: .file))" + (app.signedAt.map { " · " + $0.formatted(date: .abbreviated, time: .omitted) } ?? ""))
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Text(app.bundle).font(.caption).foregroundStyle(.tertiary).lineLimit(1)
                         }
                         Spacer()
-                        Button("Firma") { selected = app }
+                        Button(app.signedAt == nil ? "Firma" : "Installa") { act(app) }
                             .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).bold()
                     }
                     .padding(.vertical, 4)
@@ -137,7 +150,11 @@ struct SignView: View {
 
     init(app: AppItem) {
         self.app = app
-        _options = State(initialValue: Options(name: app.name, bundle: app.bundle, version: app.version))
+        var o = Options(name: app.name, bundle: app.bundle, version: app.version)
+        let d = UserDefaults.standard
+        o.fileSharing = d.bool(forKey: "optFileSharing"); o.proMotion = d.bool(forKey: "optProMotion")
+        o.removePlugins = d.bool(forKey: "optPlugins"); o.removeDevices = d.bool(forKey: "optDevices")
+        _options = State(initialValue: o)
     }
 
     var body: some View {
@@ -170,6 +187,12 @@ struct SignView: View {
                         .onDelete { options.dylibs.remove(atOffsets: $0) }
                     Button("Aggiungi .dylib", systemImage: "plus") { picking = true }
                 } header: { Text("Dylib da iniettare") } footer: { Text("Solo dylib autonomi: quelli che richiedono Substrate non partono.") }
+                Section("Opzioni") {
+                    Toggle("Condivisione file (app File)", isOn: $options.fileSharing)
+                    Toggle("ProMotion 120 Hz", isOn: $options.proMotion)
+                    Toggle("Rimuovi estensioni e Watch", isOn: $options.removePlugins)
+                    Toggle("Rimuovi dispositivi supportati", isOn: $options.removeDevices)
+                }
                 if let signed { Section { ShareLink("Condividi IPA firmato", item: signed) } }
                 if !status.isEmpty { Section { Text(status).font(.footnote) } }
             }
@@ -199,11 +222,15 @@ struct SignView: View {
         guard let cert = store.cert(certID) else { return }
         busy = true; status = "Firmo…"
         let opts = options, item = app
+        Trace.reset(); Trace.log("tap")
         Task {
             do {
-                let result = try await Task.detached { try Signer.sign(item, cert: cert, options: opts) }.value
+                let result = try await Work.run { try Signer.sign(item, cert: cert, options: opts) }
                 signed = result.ipa
+                try store.addSigned(result, from: item)
+                Trace.log("install: start")
                 try Installer.shared.install(result)
+                Trace.log("install: ok")
                 status = "Tocca Installa e lascia Loresign aperta finché finisce."
             } catch { status = error.localizedDescription }
             busy = false
@@ -307,6 +334,12 @@ struct AddCertView: View {
 struct SettingsView: View {
     @AppStorage("tint") private var tint = "indigo"
     @AppStorage("scheme") private var scheme = 0
+    @State private var trace = Trace.text
+    @AppStorage("optFileSharing") private var optFileSharing = false
+    @AppStorage("optProMotion") private var optProMotion = false
+    @AppStorage("optPlugins") private var optPlugins = false
+    @AppStorage("optDevices") private var optDevices = false
+    @State private var used = Files.size(Files.dir("Apps"))
 
     var body: some View {
         NavigationStack {
@@ -324,12 +357,107 @@ struct SettingsView: View {
                         }
                     }
                 }
+                Section("Opzioni di firma predefinite") {
+                    Toggle("Condivisione file (app File)", isOn: $optFileSharing)
+                    Toggle("ProMotion 120 Hz", isOn: $optProMotion)
+                    Toggle("Rimuovi estensioni e Watch", isOn: $optPlugins)
+                    Toggle("Rimuovi dispositivi supportati", isOn: $optDevices)
+                }
+                Section("Archivio") {
+                    LabeledContent("Spazio usato", value: ByteCountFormatter.string(fromByteCount: used, countStyle: .file))
+                    Button("Svuota file temporanei", role: .destructive) {
+                        let fm = FileManager.default
+                        for u in (try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: u) }
+                        used = Files.size(Files.dir("Apps"))
+                    }
+                }
                 Section("Info") {
                     LabeledContent("Versione", value: "2.0")
                     LabeledContent("Installazione", value: "Server locale")
                 }
+                Section("Diagnostica") {
+                    Text(trace.isEmpty ? "Nessun log" : trace).font(.caption.monospaced())
+                    Button("Aggiorna") { trace = Trace.text }
+                }
             }
             .navigationTitle("Impostazioni")
+        }
+    }
+}
+
+struct SourcesView: View {
+    @State private var urls = UserDefaults.standard.stringArray(forKey: "sources") ?? []
+    @State private var adding = false
+    @State private var text = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(urls, id: \.self) { s in
+                    if let url = URL(string: s) {
+                        NavigationLink { SourceView(url: url) } label: { Label(url.host ?? s, systemImage: "globe").lineLimit(1) }
+                    }
+                }
+                .onDelete { urls.remove(atOffsets: $0); UserDefaults.standard.set(urls, forKey: "sources") }
+            }
+            .overlay {
+                if urls.isEmpty {
+                    ContentUnavailableView("Nessuna sorgente", systemImage: "globe",
+                                           description: Text("Aggiungi l'URL di un repository in formato AltStore"))
+                }
+            }
+            .navigationTitle("Sorgenti")
+            .toolbar { Button("Aggiungi", systemImage: "plus") { text = ""; adding = true } }
+            .alert("Nuova sorgente", isPresented: $adding) {
+                TextField("https://…", text: $text).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Aggiungi") {
+                    let t = text.trimmingCharacters(in: .whitespaces)
+                    if URL(string: t)?.scheme?.hasPrefix("http") == true { urls.append(t); UserDefaults.standard.set(urls, forKey: "sources") }
+                }
+                Button("Annulla", role: .cancel) {}
+            }
+        }
+    }
+}
+
+struct SourceView: View {
+    let url: URL
+    @Environment(Store.self) private var store
+    @State private var title = ""
+    @State private var apps: [RepoApp] = []
+    @State private var message: String?
+    @State private var loading = true
+
+    var body: some View {
+        List(apps) { app in
+            HStack(spacing: 12) {
+                AsyncImage(url: app.icon) { $0.resizable() } placeholder: { Color.gray.opacity(0.2) }
+                    .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                VStack(alignment: .leading) {
+                    Text(app.name).font(.headline)
+                    Text("\(app.version) · \(app.subtitle)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Button("Ottieni") { get(app) }.buttonStyle(.bordered).buttonBorderShape(.capsule).bold()
+            }
+        }
+        .overlay { if loading { ProgressView() } }
+        .navigationTitle(title.isEmpty ? (url.host ?? "Sorgente") : title)
+        .safeAreaInset(edge: .bottom) { if let message { Banner(text: message) } }
+        .task {
+            do { (title, apps) = try await Repo.fetch(url) } catch { message = error.localizedDescription }
+            loading = false
+        }
+    }
+
+    private func get(_ app: RepoApp) {
+        message = "Scarico \(app.name)…"
+        Task {
+            do {
+                let (tmp, _) = try await URLSession.shared.download(from: app.download)
+                store.add(try await Task.detached { try Store.prepare(tmp) }.value)
+                message = "\(app.name) aggiunta alla libreria"
+            } catch { message = error.localizedDescription }
         }
     }
 }
