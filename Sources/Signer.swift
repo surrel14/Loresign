@@ -42,7 +42,9 @@ enum Files {
     }
     static func size(_ dir: URL) -> Int64 {
         let files = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey])?.allObjects as? [URL] ?? []
-        return files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        var total: Int64 = 0
+        for u in files { total += Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        return total
     }
     static func copy(_ src: URL, to dst: URL) throws {
         let scoped = src.startAccessingSecurityScopedResource()
@@ -246,12 +248,14 @@ enum Repo {
         guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure("Sorgente non valida") }
         let apps = (j["apps"] as? [[String: Any]] ?? []).compactMap { a -> RepoApp? in
             let v = (a["versions"] as? [[String: Any]])?.first
+            let link = (v?["downloadURL"] ?? a["downloadURL"]) as? String
+            let version = (v?["version"] ?? a["version"]) as? String
+            let subtitle = (a["subtitle"] ?? a["developerName"]) as? String
+            let icon = (a["iconURL"] as? String).flatMap { URL(string: $0) }
             guard let name = a["name"] as? String, let bundle = a["bundleIdentifier"] as? String,
-                  let dl = ((v?["downloadURL"] ?? a["downloadURL"]) as? String).flatMap(URL.init(string:)) else { return nil }
-            return RepoApp(id: bundle + dl.absoluteString, name: name, bundle: bundle,
-                           version: (v?["version"] ?? a["version"]) as? String ?? "",
-                           subtitle: (a["subtitle"] ?? a["developerName"]) as? String ?? "",
-                           icon: (a["iconURL"] as? String).flatMap(URL.init(string:)), download: dl)
+                  let link, let dl = URL(string: link) else { return nil }
+            return RepoApp(id: bundle + link, name: name, bundle: bundle, version: version ?? "",
+                           subtitle: subtitle ?? "", icon: icon, download: dl)
         }
         return (j["name"] as? String ?? url.host ?? "Sorgente", apps)
     }
