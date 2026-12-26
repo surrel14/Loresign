@@ -80,6 +80,19 @@ struct LibraryView: View {
     @State private var query = ""
     @State private var showSigned = false
 
+    private var visible: [AppItem] {
+        store.apps.filter { app in
+            let matches = query.isEmpty || app.name.localizedCaseInsensitiveContains(query)
+            return (app.signedAt != nil) == showSigned && matches
+        }
+    }
+
+    private func subtitle(_ app: AppItem) -> String {
+        var s = "\(app.version) · " + ByteCountFormatter.string(fromByteCount: Int64(app.size), countStyle: .file)
+        if let d = app.signedAt { s += " · " + d.formatted(date: .abbreviated, time: .omitted) }
+        return s
+    }
+
     private func act(_ app: AppItem) {
         guard app.signedAt != nil else { selected = app; return }
         do {
@@ -94,12 +107,12 @@ struct LibraryView: View {
                 Picker("Vista", selection: $showSigned) {
                     Text("Importate").tag(false); Text("Firmate").tag(true)
                 }.pickerStyle(.segmented).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-                ForEach(store.apps.filter { ($0.signedAt != nil) == showSigned && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }) { app in
+                ForEach(visible) { app in
                     HStack(spacing: 12) {
                         Icon(data: app.icon, size: 56)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(app.name).font(.headline)
-                            Text("\(app.version) · \(ByteCountFormatter.string(fromByteCount: Int64(app.size), countStyle: .file))" + (app.signedAt.map { " · " + $0.formatted(date: .abbreviated, time: .omitted) } ?? ""))
+                            Text(subtitle(app))
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Text(app.bundle).font(.caption).foregroundStyle(.tertiary).lineLimit(1)
                         }
