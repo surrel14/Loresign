@@ -20,7 +20,7 @@ struct AppItem: Codable, Identifiable {
     var url: URL { Files.dir("Apps").appendingPathComponent("\(id).ipa") }
 }
 
-struct Cert: Codable, Identifiable {
+struct Cert: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
     var expires: Date?
@@ -32,6 +32,7 @@ struct Options {
     var name, bundle, version: String
     var dylibs: [URL] = []
     var fileSharing = false, proMotion = false, removePlugins = false, removeDevices = false
+    var forceStyle = 0
 }
 
 enum Files {
@@ -111,6 +112,12 @@ enum Keychain {
         save()
     }
 
+    func clearSigned() {
+        for a in apps where a.signedAt != nil { try? FileManager.default.removeItem(at: a.url) }
+        apps.removeAll { $0.signedAt != nil }
+        save()
+    }
+
     func add(_ item: AppItem) { apps.insert(item, at: 0); save() }
 
     func addCert(p12: URL, profile: URL, password: String) throws {
@@ -186,13 +193,14 @@ enum Signer {
 
         if o.removePlugins { for d in ["PlugIns", "Watch"] { try? fm.removeItem(at: app.appendingPathComponent(d)) } }
         let infoURL = app.appendingPathComponent("Info.plist")
-        if o.fileSharing || o.proMotion || o.removeDevices, let info = NSMutableDictionary(contentsOf: infoURL) {
+        if o.fileSharing || o.proMotion || o.removeDevices || o.forceStyle != 0, let info = NSMutableDictionary(contentsOf: infoURL) {
             if o.fileSharing {
                 info.setObject(true, forKey: "UIFileSharingEnabled" as NSString)
                 info.setObject(true, forKey: "LSSupportsOpeningDocumentsInPlace" as NSString)
             }
             if o.proMotion { info.setObject(true, forKey: "CADisableMinimumFrameDurationOnPhone" as NSString) }
             if o.removeDevices { info.removeObject(forKey: "UISupportedDevices") }
+            if o.forceStyle != 0 { info.setObject(o.forceStyle == 1 ? "Light" : "Dark", forKey: "UIUserInterfaceStyle" as NSString) }
             info.write(to: infoURL, atomically: true)
         }
         let name = o.name.isEmpty ? item.name : o.name
@@ -237,13 +245,21 @@ enum Work {
 
 struct RepoApp: Identifiable {
     let id: String
-    let name, bundle, version, subtitle: String
+    let name, bundle, version, subtitle, desc: String
     let icon: URL?
     let download: URL
+    var size = 0
+    var shots: [URL] = []
+}
+
+struct RepoInfo {
+    let name, desc: String
+    let icon: URL?
+    let apps: [RepoApp]
 }
 
 enum Repo {
-    static func fetch(_ url: URL) async throws -> (String, [RepoApp]) {
+    static func fetch(_ url: URL) async throws -> RepoInfo {
         let (data, _) = try await URLSession.shared.data(from: url)
         guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure("Sorgente non valida") }
         let apps = (j["apps"] as? [[String: Any]] ?? []).compactMap { a -> RepoApp? in
@@ -251,12 +267,28 @@ enum Repo {
             let link = (v?["downloadURL"] ?? a["downloadURL"]) as? String
             let version = (v?["version"] ?? a["version"]) as? String
             let subtitle = (a["subtitle"] ?? a["developerName"]) as? String
+            let desc = (v?["localizedDescription"] ?? a["localizedDescription"]) as? String
+            let size = (v?["size"] ?? a["size"]) as? Int
+            let shots = (a["screenshotURLs"] as? [String] ?? []).compactMap { URL(string: $0) }
             let icon = (a["iconURL"] as? String).flatMap { URL(string: $0) }
             guard let name = a["name"] as? String, let bundle = a["bundleIdentifier"] as? String,
                   let link, let dl = URL(string: link) else { return nil }
             return RepoApp(id: bundle + link, name: name, bundle: bundle, version: version ?? "",
-                           subtitle: subtitle ?? "", icon: icon, download: dl)
+                           subtitle: subtitle ?? "", desc: desc ?? "", icon: icon, download: dl,
+                           size: size ?? 0, shots: shots)
         }
-        return (j["name"] as? String ?? url.host ?? "Sorgente", apps)
+        let icon = (j["iconURL"] as? String).flatMap { URL(string: $0) } ?? apps.first?.icon
+        return RepoInfo(name: j["name"] as? String ?? url.host ?? "Sorgente",
+                        desc: j["description"] as? String ?? "", icon: icon, apps: apps)
+    }
+}
+
+extension Cert {
+    var details: [String: Any] {
+        guard let data = try? Data(contentsOf: profile),
+              let a = data.range(of: Data("<?xml".utf8)), let b = data.range(of: Data("</plist>".utf8)),
+              let p = try? PropertyListSerialization.propertyList(from: data[a.lowerBound..<b.upperBound], format: nil) as? [String: Any]
+        else { return [:] }
+        return p
     }
 }
