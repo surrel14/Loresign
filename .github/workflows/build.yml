@@ -5,6 +5,15 @@ jobs:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
+      - name: Icona
+        run: |
+          D=Sources/Assets.xcassets/AppIcon.appiconset
+          mkdir -p $D
+          cp AppIcon-Light.png $D/light.png
+          cp AppIcon-Dark.png $D/dark.png
+          cp AppIcon-Tinted.png $D/tinted.png
+          echo '{"info":{"version":1,"author":"xcode"}}' > Sources/Assets.xcassets/Contents.json
+          echo '{"images":[{"filename":"light.png","idiom":"universal","platform":"ios","size":"1024x1024"},{"appearances":[{"appearance":"luminosity","value":"dark"}],"filename":"dark.png","idiom":"universal","platform":"ios","size":"1024x1024"},{"appearances":[{"appearance":"luminosity","value":"tinted"}],"filename":"tinted.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"version":1,"author":"xcode"}}' > $D/Contents.json
       - run: |
           curl -fsSL -o xg.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
           unzip -q xg.zip
